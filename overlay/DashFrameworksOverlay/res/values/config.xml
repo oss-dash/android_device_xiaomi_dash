@@ -79,6 +79,12 @@
          that can be set by the user. -->
     <item name="config_screenBrightnessDimFloat" format="float" type="dimen">0.05511811</item>
 
+    <!-- Minimum amount the screen is dimmed by before the timeout. The framework default
+         of 0.04 is about 48 nits on this panel (the brightness float is close to linear in
+         nits, 600 nits at 0.5), so anything below ~50 nits dimmed to the 2 nit panel minimum
+         and looked off, for example in MIUI Camera. 0.01 is about 12 nits. -->
+    <item name="config_screenBrightnessMinimumDimAmountFloat" format="float" type="dimen">0.01</item>
+
     <!-- Array of light sensor lux values to define our levels for auto backlight brightness support.
          The N entries of this array define N + 1 control points as follows:
          (1-based arrays)
