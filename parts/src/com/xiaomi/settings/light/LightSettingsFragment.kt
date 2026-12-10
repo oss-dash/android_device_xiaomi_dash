@@ -18,6 +18,15 @@ import com.xiaomi.settings.widget.TickSeekBarPreference
 
 class LightSettingsFragment : SettingsBasePreferenceFragment(), Preference.OnPreferenceChangeListener {
 
+    private companion object {
+        val PREVIEW_SECTIONS = listOf(
+            "light_charging",
+            "light_incoming_call",
+            "light_notifications",
+            "light_dynamic_notifications",
+        )
+    }
+
     private var enablePref: MainSwitchPreference? = null
     private var standaloneEnablePref: SwitchPreferenceCompat? = null
     private var notificationsAppsPref: Preference? = null
@@ -49,6 +58,10 @@ class LightSettingsFragment : SettingsBasePreferenceFragment(), Preference.OnPre
             "light_game_mode_color",
             "light_brightness",
             "light_gradient_speed",
+            "light_charging_effect",
+            "light_incoming_call_effect",
+            "light_notifications_effect",
+            "light_dynamic_notifications_effect",
         ).forEach { key ->
             findPreference<Preference>(key)?.onPreferenceChangeListener = this
         }
@@ -60,6 +73,13 @@ class LightSettingsFragment : SettingsBasePreferenceFragment(), Preference.OnPre
         findPreference<Preference>("light_gradient_speed_reset")?.setOnPreferenceClickListener {
             findPreference<TickSeekBarPreference>("light_gradient_speed")?.setValue(50)
             true
+        }
+
+        PREVIEW_SECTIONS.forEach { prefix ->
+            findPreference<Preference>("${prefix}_preview")?.setOnPreferenceClickListener {
+                previewEffect(prefix)
+                true
+            }
         }
 
         notifAccessPref = findPreference("light_notif_access")
@@ -102,6 +122,15 @@ class LightSettingsFragment : SettingsBasePreferenceFragment(), Preference.OnPre
         return true
     }
 
+    private fun previewEffect(prefix: String) {
+        val ctx = context ?: return
+        if (enablePref?.isChecked != true) return
+        val intent = Intent(ctx, LightService::class.java).setAction(LightService.ACTION_PULSE)
+        if (prefix == "light_dynamic_notifications") intent.putExtra("dynamic", true)
+        else intent.putExtra(LightService.EXTRA_PREVIEW, prefix)
+        ctx.startService(intent)
+    }
+
     private fun updateNotifAccessSummary() {
         val ctx = context ?: return
         val component = ComponentName(ctx, LightNotificationService::class.java)
@@ -127,10 +156,16 @@ class LightSettingsFragment : SettingsBasePreferenceFragment(), Preference.OnPre
                     LedManager.turnOff()
                 }
             }
+            // Show the picked effect or color right away. The service handles
+            // the intent after this returns, so it reads the new value.
+            "light_charging_effect", "light_incoming_call_effect",
+            "light_notifications_effect", "light_dynamic_notifications_effect" ->
+                previewEffect(preference.key.removeSuffix("_effect"))
+            "light_charging_color", "light_incoming_call_color", "light_notifications_color" ->
+                previewEffect(preference.key.removeSuffix("_color"))
             "light_standalone_enable", "light_standalone_color",
             "light_brightness", "light_gradient_speed", "light_camera_enable", "light_camera_color",
-            "light_charging_color", "light_charging_mode", "light_music_color", "light_game_mode_color",
-            "light_incoming_call_color", "light_notifications_color" -> {
+            "light_charging_mode", "light_music_color", "light_game_mode_color" -> {
                 // Restart service to apply the state change
                 val enabled = enablePref?.isChecked == true
                 if (enabled) {

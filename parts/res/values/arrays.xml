@@ -10,4 +10,21 @@
         <item>level</item>
         <item>custom</item>
     </string-array>
+
+    <!-- Pulsing effects, see LedEffect -->
+    <string-array name="light_effect_entries">
+        <item>@string/light_effect_breathe</item>
+        <item>@string/light_effect_heartbeat</item>
+        <item>@string/light_effect_wave</item>
+        <item>@string/light_effect_alternate</item>
+        <item>@string/light_effect_ripple</item>
+    </string-array>
+
+    <string-array name="light_effect_values" translatable="false">
+        <item>breathe</item>
+        <item>heartbeat</item>
+        <item>wave</item>
+        <item>alternate</item>
+        <item>ripple</item>
+    </string-array>
 </resources>

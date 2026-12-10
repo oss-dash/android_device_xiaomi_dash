@@ -37,6 +37,7 @@ import androidx.preference.PreferenceManager
 import com.xiaomi.settings.touch.GameState
 import java.util.Arrays
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -106,6 +107,17 @@ class LightService : Service() {
         private const val MUSIC_STOP_GRACE_MS = 4000L
         // If the global Visualizer goes silent without releasing, restart it.
         private const val VIZ_STALE_MS = 2500L
+
+        const val ACTION_PULSE = "ACTION_PULSE_NOTIFICATION"
+        /** Preview of an effect from the settings: prefix of its preference keys. */
+        const val EXTRA_PREVIEW = "preview"
+        private const val OWNER_PULSE = "pulse"
+        private const val PULSE_WINDOW_MS = 5000L
+        /** More than the longest cycle plus its fade out. */
+        private const val PULSE_FADE_MAX_MS = 3500L
+        private const val PULSE_WAKELOCK_MS = PULSE_WINDOW_MS + PULSE_FADE_MAX_MS + 500L
+        /** Charging can last hours: a lower frame rate is enough. */
+        private const val CHARGING_TICK_MS = 40L
         private const val PULSE_RESTART_DELAY_MS = 1500L
         private const val PULSE_RESTART_SLOW_DELAY_MS = 15000L
         private const val PULSE_RESTART_MAX_ATTEMPTS = 6
@@ -163,11 +175,30 @@ class LightService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { mainHandler.post(it) }
+    /** Tells the end of an old fade-out from a new pulse. */
+    private val pulseGeneration = AtomicInteger()
+    @Volatile private var previewPrefix: String? = null
+    @Volatile private var dynamicColors = LedManager.randomColorPair()
+
     private val notificationTimeoutRunnable = Runnable {
         Log.i(TAG, "Notification pulse timeout reached")
+        // Let the running cycle end and fade out instead of cutting it.
+        val generation = pulseGeneration.get()
+        val fading = LedManager.finishEffect(OWNER_PULSE) {
+            mainHandler.post { if (generation == pulseGeneration.get()) endPulse() }
+        }
+        // A call can take the strip during the fade-out, then it never reports.
+        if (fading) mainHandler.postDelayed(pulseEndFallback, PULSE_FADE_MAX_MS) else endPulse()
+    }
+
+    private val pulseEndFallback = Runnable { endPulse() }
+
+    private fun endPulse() {
+        mainHandler.removeCallbacks(pulseEndFallback)
         isNotificationPulsing = false
         isDynamicNotification = false
         notificationDeferred = false
+        previewPrefix = null
         postUpdateLedState()
         if (wakeLock?.isHeld == true) {
             wakeLock?.release()
@@ -327,12 +358,15 @@ class LightService : Service() {
      * notification can start its window the moment the strip frees up.
      */
     private fun startPulseWindow() {
-        if (wakeLock?.isHeld == false) {
-            wakeLock?.acquire(6000)
-        }
+        // Not reference counted: this also extends a wakelock already held,
+        // the frames are computed on the CPU until the pulse ends.
+        wakeLock?.acquire(PULSE_WAKELOCK_MS)
         isNotificationPulsing = true
+        pulseGeneration.incrementAndGet()
+        LedManager.resumeEffect(OWNER_PULSE)
+        mainHandler.removeCallbacks(pulseEndFallback)
         mainHandler.removeCallbacks(notificationTimeoutRunnable)
-        mainHandler.postDelayed(notificationTimeoutRunnable, 5000)
+        mainHandler.postDelayed(notificationTimeoutRunnable, PULSE_WINDOW_MS)
     }
 
     private var visualizerHandlerThread: HandlerThread? = null
@@ -352,6 +386,7 @@ class LightService : Service() {
             "light_charging_enable",
             "light_incoming_call_enable",
             "light_incoming_call_color",
+            "light_incoming_call_effect",
             "light_camera_enable",
             "light_camera_color",
             "light_standalone_enable",
@@ -364,6 +399,9 @@ class LightService : Service() {
             "light_game_mode_apps",
             "light_charging_color",
             "light_charging_mode",
+            "light_charging_effect",
+            "light_notifications_effect",
+            "light_dynamic_notifications_effect",
             "light_dynamic_notifications_enable" -> {
                 Log.i(TAG, "Preference changed: $key")
                 if (key == "light_music_enable" || key == "light_music_apps") {
@@ -684,6 +722,7 @@ class LightService : Service() {
         mediaSessionManager = getSystemService(MediaSessionManager::class.java)
         wakeLock = getSystemService(PowerManager::class.java)
             ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LightService:NotificationPulse")
+            ?.apply { setReferenceCounted(false) }
 
         telephonyRegistered = tryRegisterTelephony(verbose = true)
         cameraRegistered = tryRegisterCamera(verbose = true)
@@ -721,9 +760,11 @@ class LightService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "ACTION_PULSE_NOTIFICATION") {
+        if (intent?.action == ACTION_PULSE) {
             Log.i(TAG, "Received ACTION_PULSE_NOTIFICATION")
             isDynamicNotification = intent.getBooleanExtra("dynamic", false)
+            previewPrefix = intent.getStringExtra(EXTRA_PREVIEW)
+            if (isDynamicNotification) dynamicColors = LedManager.randomColorPair()
             // Rhythmic mode outranks notifications. Hold this one until the
             // strip is free instead of interrupting the beat; updateLedState
             // releases it as soon as playback stops.
@@ -1252,6 +1293,24 @@ class LightService : Service() {
         else solid(color)
     }
 
+    private fun effectFor(prefix: String, default: LedEffect = LedEffect.BREATHE): LedEffect =
+        LedEffect.of(sharedPreferences.getString("${prefix}_effect", default.value))
+
+    private fun chargingColor(): String {
+        val mode = sharedPreferences.getString("light_charging_mode", "level") ?: "level"
+        if (mode == "custom") {
+            return sharedPreferences.getString("light_charging_color", "00ff00") ?: "00ff00"
+        }
+        // Battery bands: 1-25 red, 26-50 orange, 51-75 yellow, 76-100 green.
+        return when {
+            batteryPct < 0 -> "00ff00"
+            batteryPct <= 25 -> "ff0000"
+            batteryPct <= 50 -> "ff7f00"
+            batteryPct <= 75 -> "ffff00"
+            else -> "00ff00"
+        }
+    }
+
     private fun updateLedState() {
         val masterEnabled = sharedPreferences.getBoolean("light_enable", false)
         if (!masterEnabled) {
@@ -1275,10 +1334,9 @@ class LightService : Service() {
             val callEnabled = sharedPreferences.getBoolean("light_incoming_call_enable", false)
             if (callEnabled) {
                 Log.d(TAG, "updateLedState: Incoming call priority")
-                stopAllEffects()
-                applyEffectColor("light_incoming_call_color", "ff0000") { color ->
-                    LedManager.setBlink(color, 1000, 1000, 1000, 1000, true)
-                }
+                stopVisualizer()
+                val color = sharedPreferences.getString("light_incoming_call_color", "ff0000") ?: "ff0000"
+                LedManager.setEffect("call", effectFor("light_incoming_call"), color)
                 return
             }
         }
@@ -1347,22 +1405,36 @@ class LightService : Service() {
             startPulseWindow()
         }
         if (isNotificationPulsing) {
+            val preview = previewPrefix
+            if (preview != null) {
+                stopVisualizer()
+                val color =
+                    if (preview == "light_charging") chargingColor()
+                    else sharedPreferences.getString("${preview}_color", "ff0000") ?: "ff0000"
+                LedManager.setEffect(OWNER_PULSE, effectFor(preview), color)
+                return
+            }
             if (isDynamicNotification) {
                 val dynEnabled = sharedPreferences.getBoolean("light_dynamic_notifications_enable", false)
                 if (dynEnabled) {
                     Log.d(TAG, "updateLedState: Dynamic notification pulse priority")
-                    stopAllEffects()
-                    LedManager.setDynamicBlink(1000, 1000, 1000, 1000, true)
+                    stopVisualizer()
+                    val (top, bottom) = dynamicColors
+                    LedManager.setEffect(
+                        OWNER_PULSE,
+                        effectFor("light_dynamic_notifications", LedEffect.WAVE),
+                        top,
+                        bottom,
+                    )
                     return
                 }
             } else {
                 val notifEnabled = sharedPreferences.getBoolean("light_notifications_enable", false)
                 if (notifEnabled) {
                     Log.d(TAG, "updateLedState: Notification pulse priority")
-                    stopAllEffects()
-                    applyEffectColor("light_notifications_color", "ff0000") { color ->
-                        LedManager.setBlink(color, 1000, 1000, 1000, 1000, true)
-                    }
+                    stopVisualizer()
+                    val color = sharedPreferences.getString("light_notifications_color", "ff0000") ?: "ff0000"
+                    LedManager.setEffect(OWNER_PULSE, effectFor("light_notifications"), color)
                     return
                 }
             }
@@ -1373,22 +1445,13 @@ class LightService : Service() {
             val chargingEnabled = sharedPreferences.getBoolean("light_charging_enable", false)
             if (chargingEnabled) {
                 Log.d(TAG, "updateLedState: Charging priority")
-                stopAllEffects()
-                val mode = sharedPreferences.getString("light_charging_mode", "level") ?: "level"
-                val color = if (mode == "custom") {
-                    sharedPreferences.getString("light_charging_color", "00ff00") ?: "00ff00"
-                } else {
-                    // Battery bands: 1-25 red, 26-50 orange, 51-75 yellow, 76-100 green.
-                    when {
-                        batteryPct < 0 -> "00ff00"
-                        batteryPct <= 25 -> "ff0000"
-                        batteryPct <= 50 -> "ff7f00"
-                        batteryPct <= 75 -> "ffff00"
-                        else -> "00ff00"
-                    }
-                }
-                if (color == "gradient") LedManager.setGradientSweep(true)
-                else LedManager.setBlink(color, 2000, 1000, 2000, 1000, true)
+                stopVisualizer()
+                LedManager.setEffect(
+                    "charging",
+                    effectFor("light_charging"),
+                    chargingColor(),
+                    tickMs = CHARGING_TICK_MS,
+                )
                 return
             }
         }

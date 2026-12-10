@@ -11,12 +11,15 @@ import android.os.HandlerThread
 import android.util.Log
 import com.xiaomi.settings.utils.FileUtils
 import java.io.FileOutputStream
+import kotlin.math.exp
+import kotlin.math.pow
 
 /**
  * Driver for the AW21024 RGB LED (back light effects).
  *
  * Nodes: hwen / run / repeat / period / brightness / rgbcolor / gradient.
- * runMode 1 = always-on, 2 = blink/breathe.
+ * runMode 1 = always-on. The pulsing effects are computed in software, see
+ * setEffect.
  *
  * Gradient ("rainbow") is a software hue sweep, not the driver mode:
  * the driver's built-in gradient neither cycles the full wheel nor
@@ -51,10 +54,16 @@ object LedManager {
      * squeezes the whole animation into the bottom third of the response
      * curve, where perceptual steps are largest - so beats read as a harsh
      * on/off snap instead of a breath. Only setVisualizerBrightness uses
-     * this; static/blink/breathe effects keep [BASE_BRIGHTNESS] so their
+     * this; static colors keep [BASE_BRIGHTNESS] so their
      * brightness and power draw are unchanged.
      */
     private const val VISUALIZER_MAX_BRIGHTNESS = 255
+
+    /**
+     * Peak of the software effects. They are at the peak only for a moment,
+     * so it can be higher than [BASE_BRIGHTNESS] without drawing more power.
+     */
+    private const val EFFECT_MAX_BRIGHTNESS = 160
 
     /**
      * White-point trim: full 0xFFFFFF renders pinkish on this strip
@@ -70,6 +79,9 @@ object LedManager {
     var brightnessScale: Float = 1f
     @Volatile
     var gradientSpeed: Int = 50
+
+    private fun effectBrightness(): Int =
+        (EFFECT_MAX_BRIGHTNESS * brightnessScale).toInt().coerceIn(1, EFFECT_MAX_BRIGHTNESS)
 
     private fun scaledBrightness(): Int = (BASE_BRIGHTNESS * brightnessScale).toInt().coerceIn(1, BASE_BRIGHTNESS)
 
@@ -93,15 +105,10 @@ object LedManager {
     private var lastRunMode = -1
     private var lastColorHex = ""
     private var lastGradientSpeed = -1
-    private var lastRiseMs = -1
-    private var lastOnMs = -1
-    private var lastFallMs = -1
-    private var lastOffMs = -1
-    private var lastRepeat = false
     private var lastOffTimeMs = 0L
 
     /**
-     * Brightness scale folded into the static/blink dedupe keys: the
+     * Brightness scale folded into the static dedupe key: the
      * node write happens inside those paths, so a brightness-slider
      * change with an otherwise identical effect must not early-return
      * or the new scale would never reach the hardware.
@@ -136,16 +143,191 @@ object LedManager {
 
     private val dynamicColors = arrayOf("ff0000", "ff7f00", "ffff00", "00ff00", "00ffff", "0000ff", "800080", "ff00ff")
 
+    /** Two different random colors, for the top and the bottom half. */
+    fun randomColorPair(): Pair<String, String> {
+        val (top, bottom) = dynamicColors.toList().shuffled()
+        return top to bottom
+    }
+
+    // Software effects (see LedEffect). The driver's own breathing pattern
+    // restarts from scratch at every change and cannot move the halves
+    // separately, so every frame is computed here and written through
+    // rgbcolor: scaling the color gives 8 bits per channel, more than the
+    // few global current steps below the peak brightness.
+    private const val EFFECT_TICK_MS = 16L
+    private const val EFFECT_GAMMA = 2.2f
+
+    /** Low-pass on the output: hides every jump (new effect, color or end). */
+    private const val EFFECT_SMOOTH_MS = 50f
+
+    private var effect: LedEffect? = null
+    private var effectOwner = ""
+    private var effectTop = ""
+    private var effectBottom = ""
+    private var effectPhase = 0f
+    private var effectHue = 0f
+    private var effectTickMs = EFFECT_TICK_MS
+    private var effectLastMs = 0L
+    private var effectLastScale = -1f
+    private var effectFinishing = false
+    private var effectFading = false
+    private var effectDone: (() -> Unit)? = null
+    private val effectOut = FloatArray(6)
+    private val effectTarget = FloatArray(6)
+    private val effectWritten = intArrayOf(-1, -1)
+
+    private val effectTick =
+        object : Runnable {
+            override fun run() {
+                val done = synchronized(LedManager) { if (effectFrame(this)) effectDone else null }
+                // Outside the lock: the callback ends up in the service.
+                done?.invoke()
+            }
+        }
+
+    /** One frame. Returns true once a finishing effect has faded out. */
+    private fun effectFrame(tick: Runnable): Boolean {
+        val fx = effect ?: return false
+        val now = android.os.SystemClock.uptimeMillis()
+        val delta =
+            if (effectLastMs == 0L) effectTickMs
+            else (now - effectLastMs).coerceIn(1L, effectTickMs * 4)
+        effectLastMs = now
+
+        effectPhase += delta.toFloat() / fx.periodMs
+        if (effectPhase >= 1f) {
+            effectPhase %= 1f
+            if (effectFinishing) effectFading = true
+        }
+        effectHue = (effectHue + 360f * delta / sweepCycleMs()) % 360f
+
+        if (effectFading) {
+            effectTarget.fill(0f)
+        } else {
+            effectColor(effectTop, fx.top(effectPhase), 0)
+            effectColor(effectBottom, fx.bottom(effectPhase), 3)
+        }
+        val k = 1f - exp(-delta / EFFECT_SMOOTH_MS)
+        for (i in effectOut.indices) effectOut[i] += (effectTarget[i] - effectOut[i]) * k
+
+        if (effectLastScale != brightnessScale) {
+            effectLastScale = brightnessScale
+            writeFast(BRIGHTNESS_NODE, effectBrightness().toString())
+        }
+        writeZone(0, "0x03")
+        writeZone(1, "0x04")
+
+        if (effectFading && effectOut.all { it < 0.5f }) {
+            effect = null
+            return true
+        }
+        // A frame that was waiting for the lock while the effect was replaced
+        // must not start a second chain.
+        sweepHandler.removeCallbacks(tick)
+        // From the start of this frame: the I2C writes take several ms.
+        sweepHandler.postAtTime(tick, now + effectTickMs)
+        return false
+    }
+
+    private fun effectColor(hex: String, level: Float, offset: Int) {
+        val color =
+            if (hex == LedColorPreference.VALUE_GRADIENT) {
+                Color.HSVToColor(floatArrayOf(effectHue, 1f, 1f))
+            } else {
+                normalize(hex).toInt(16)
+            }
+        val gain = level.coerceIn(0f, 1f).pow(EFFECT_GAMMA)
+        effectTarget[offset] = (color shr 16 and 0xff) * gain
+        effectTarget[offset + 1] = (color shr 8 and 0xff) * gain
+        effectTarget[offset + 2] = (color and 0xff) * gain
+    }
+
+    private fun writeZone(zone: Int, index: String) {
+        var rgb = 0
+        for (i in 0..2) rgb = (rgb shl 8) or (effectOut[zone * 3 + i] + 0.5f).toInt().coerceIn(0, 255)
+        if (rgb == effectWritten[zone]) return
+        effectWritten[zone] = rgb
+        writeFast(RGBCOLOR_NODE, "$index 0x${Integer.toHexString(rgb).padStart(6, '0')}")
+    }
+
+    /**
+     * Run [fx] until another effect replaces it or [finishEffect] ends it.
+     *
+     * Asking again for what is already running keeps it going without a
+     * restart, and a new color fades in, so notifications that arrive close
+     * together are shown as one continuous light.
+     */
     @Synchronized
-    private fun setDeviceColor(colorHex: String) {
-        writeRgbPair(colorHex)
-        FileUtils.writeLine(BRIGHTNESS_NODE, scaledBrightness().toString())
+    fun setEffect(owner: String, fx: LedEffect, top: String, bottom: String = top, tickMs: Long = EFFECT_TICK_MS) {
+        val running = effect != null
+        val same = running && effect == fx && effectOwner == owner
+        // A state refresh during the fade-out must not revive the effect,
+        // only resumeEffect does.
+        if (!running || effectOwner != owner) clearFinish()
+        effectOwner = owner
+        effectTop = top
+        effectBottom = bottom
+        effectTickMs = tickMs
+        if (same) return
+
+        Log.i(TAG, "setEffect: $owner ${fx.value}")
+        effect = fx
+        effectPhase = 0f
+        if (running) return
+
+        cancelSweep(keepEffect = true)
+        effectOut.fill(0f)
+        effectWritten.fill(-1)
+        effectLastMs = 0L
+        if (!isActive || lastRunMode != 1) {
+            // run=1 lights the strip with the driver's last color and
+            // current: lower the current first, or it starts with a flash.
+            if (isActive) turnOffHardware()
+            val elapsed = System.currentTimeMillis() - lastOffTimeMs
+            if (elapsed in 0 until 15) Thread.sleep(15 - elapsed)
+            FileUtils.writeLine(HWEN_NODE, "1")
+            writeFast(BRIGHTNESS_NODE, "1")
+            Thread.sleep(5) // the driver applies brightness from a work item
+            FileUtils.writeLine(RUN_NODE, "1")
+            isActive = true
+            lastRunMode = 1
+        }
+        FileUtils.writeLine(GRADIENT_NODE, "0")
+        writeZone(0, "0x03")
+        writeZone(1, "0x04")
+        effectLastScale = -1f
+        lastColorHex = "effect"
+        sweepHandler.removeCallbacks(effectTick)
+        sweepHandler.post(effectTick)
+    }
+
+    private fun clearFinish() {
+        effectFinishing = false
+        effectFading = false
+        effectDone = null
+    }
+
+    /** Keep the effect of [owner] going if it was about to end. */
+    @Synchronized
+    fun resumeEffect(owner: String) {
+        if (effectOwner == owner) clearFinish()
+    }
+
+    /**
+     * Let the effect of [owner] complete its cycle and fade out, then call
+     * [done] on the LED thread. Returns false if it is not running.
+     */
+    @Synchronized
+    fun finishEffect(owner: String, done: () -> Unit): Boolean {
+        if (effect == null || effectOwner != owner) return false
+        effectFinishing = true
+        effectDone = done
+        return true
     }
 
     @Synchronized
-    private fun setDeviceDualColor(topColorHex: String, bottomColorHex: String) {
-        FileUtils.writeLine(RGBCOLOR_NODE, "0x04 0x${normalize(bottomColorHex)}")
-        FileUtils.writeLine(RGBCOLOR_NODE, "0x03 0x${normalize(topColorHex)}")
+    private fun setDeviceColor(colorHex: String) {
+        writeRgbPair(colorHex)
         FileUtils.writeLine(BRIGHTNESS_NODE, scaledBrightness().toString())
     }
 
@@ -205,10 +387,15 @@ object LedManager {
     private const val SWEEP_TICK_MS = 16L
 
     @Synchronized
-    private fun cancelSweep() {
+    private fun cancelSweep(keepEffect: Boolean = false) {
         sweepActive = false
         visualizerSteady = false
         sweepHandler.removeCallbacks(sweepTick)
+        if (!keepEffect) {
+            effect = null
+            effectDone = null
+            sweepHandler.removeCallbacks(effectTick)
+        }
     }
 
     @Synchronized
@@ -216,6 +403,10 @@ object LedManager {
         if (!isActive) return
         Log.i(TAG, "turnOff: Turning OFF LEDs")
         cancelSweep()
+        turnOffHardware()
+    }
+
+    private fun turnOffHardware() {
         FileUtils.writeLine(RUN_NODE, "0")
         FileUtils.writeLine(GRADIENT_NODE, "0")
         FileUtils.writeLine(REPEAT_NODE, "0")
@@ -283,61 +474,12 @@ object LedManager {
         lastScale = brightnessScale
     }
 
-    @Synchronized
-    fun setBlink(colorHex: String, riseMs: Int, onMs: Int, fallMs: Int, offMs: Int, repeat: Boolean) {
-        if (isActive && lastRunMode == 2 && lastColorHex == colorHex &&
-            lastRiseMs == riseMs && lastOnMs == onMs && lastFallMs == fallMs &&
-            lastOffMs == offMs && lastRepeat == repeat && lastScale == brightnessScale) {
-            return
-        }
-        Log.i(TAG, "setBlink: color=$colorHex, repeat=$repeat")
-        cancelSweep()
-        powerOnIfNeeded(2) // 2 = blink/breathe
-        FileUtils.writeLine(REPEAT_NODE, if (repeat) "1" else "0")
-        FileUtils.writeLine(PERIOD_NODE, "$riseMs $onMs $fallMs $offMs")
-        setDeviceColor(colorHex)
-
-        lastColorHex = colorHex
-        lastRiseMs = riseMs
-        lastOnMs = onMs
-        lastFallMs = fallMs
-        lastOffMs = offMs
-        lastRepeat = repeat
-        lastScale = brightnessScale
-    }
-
-    @Synchronized
-    fun setDynamicBlink(riseMs: Int, onMs: Int, fallMs: Int, offMs: Int, repeat: Boolean) {
-        Log.i(TAG, "setDynamicBlink")
-        cancelSweep()
-        powerOnIfNeeded(2) // 2 = blink/breathe
-        FileUtils.writeLine(REPEAT_NODE, if (repeat) "1" else "0")
-        FileUtils.writeLine(PERIOD_NODE, "$riseMs $onMs $fallMs $offMs")
-
-        val topColor = dynamicColors.random()
-        var bottomColor = dynamicColors.random()
-        while (bottomColor == topColor) {
-            bottomColor = dynamicColors.random()
-        }
-        setDeviceDualColor(topColor, bottomColor)
-
-        // "dynamic" is never a real hex value, so the equality checks in
-        // setBlink/setStaticColor never accidentally short-circuit this mode,
-        // and a fresh random pair is written on every call.
-        lastColorHex = "dynamic"
-        lastRiseMs = riseMs
-        lastOnMs = onMs
-        lastFallMs = fallMs
-        lastOffMs = offMs
-        lastRepeat = repeat
-    }
-
     /**
      * Re-publish brightness after [brightnessScale] changed, without
      * disturbing the running effect.
      *
      * Deliberately writes only the brightness node. Going through
-     * setStaticColor/setBlink to apply a scale change would also rewrite
+     * setStaticColor to apply a scale change would also rewrite
      * rgbcolor/repeat/period, and a seekbar drag fires that ~60x/second -
      * which the strip reads as the pattern restarting over and over.
      */
@@ -348,6 +490,8 @@ object LedManager {
         // The visualizer publishes its own 0..255 level on every FFT tick and
         // already multiplies in the scale, so leave it alone.
         if (visualizerSteady) return
+        // The next effect frame publishes it.
+        if (effect != null) return
         if (sweepActive) {
             // Let the next sweep tick publish it, so the write lands on the
             // sweep thread rather than racing it.

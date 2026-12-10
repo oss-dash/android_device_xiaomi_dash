@@ -42,7 +42,7 @@ class LightNotificationService : NotificationListenerService() {
 
     private fun pulse(dynamic: Boolean) {
         val intent = Intent(this, LightService::class.java)
-        intent.action = "ACTION_PULSE_NOTIFICATION"
+        intent.action = LightService.ACTION_PULSE
         if (dynamic) intent.putExtra("dynamic", true)
         startService(intent)
     }

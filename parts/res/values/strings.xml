@@ -49,6 +49,14 @@
     <string name="light_charging_title">Charging state</string>
     <string name="light_charging_summary">Pulse light while charging</string>
     <string name="light_charging_mode_title">Charging effect mode</string>
+    <string name="light_preview_title">Try it</string>
+    <string name="light_preview_summary">Show this color and effect on the ring</string>
+    <string name="light_effect_title">Effect</string>
+    <string name="light_effect_breathe">Breathe</string>
+    <string name="light_effect_heartbeat">Heartbeat</string>
+    <string name="light_effect_wave">Wave</string>
+    <string name="light_effect_alternate">Alternate</string>
+    <string name="light_effect_ripple">Ripple</string>
     <string name="light_tile_on">Effects on</string>
     <string name="light_tile_off">Effects off</string>
 </resources>

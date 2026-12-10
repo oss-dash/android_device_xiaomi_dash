@@ -69,11 +69,24 @@
             android:summary="%s"
             android:dependency="light_charging_enable"
             android:defaultValue="level" />
+        <ListPreference
+            android:key="light_charging_effect"
+            android:title="@string/light_effect_title"
+            android:entries="@array/light_effect_entries"
+            android:entryValues="@array/light_effect_values"
+            android:summary="%s"
+            android:dependency="light_charging_enable"
+            android:defaultValue="breathe" />
         <com.xiaomi.settings.light.LedColorPreference
             android:key="light_charging_color"
             android:title="@string/led_color_title"
             android:dependency="light_charging_enable"
             android:defaultValue="00ff00" />
+        <Preference
+            android:key="light_charging_preview"
+            android:title="@string/light_preview_title"
+            android:summary="@string/light_preview_summary"
+            android:dependency="light_charging_enable" />
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -85,11 +98,24 @@
             android:title="@string/light_incoming_call_title"
             android:summary="@string/light_incoming_call_summary"
             android:defaultValue="false" />
+        <ListPreference
+            android:key="light_incoming_call_effect"
+            android:title="@string/light_effect_title"
+            android:entries="@array/light_effect_entries"
+            android:entryValues="@array/light_effect_values"
+            android:summary="%s"
+            android:dependency="light_incoming_call_enable"
+            android:defaultValue="breathe" />
         <com.xiaomi.settings.light.LedColorPreference
             android:key="light_incoming_call_color"
             android:title="@string/led_color_title"
             android:dependency="light_incoming_call_enable"
             android:defaultValue="ff0000" />
+        <Preference
+            android:key="light_incoming_call_preview"
+            android:title="@string/light_preview_title"
+            android:summary="@string/light_preview_summary"
+            android:dependency="light_incoming_call_enable" />
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -121,11 +147,24 @@
             android:title="@string/light_notifications_title"
             android:summary="@string/light_notifications_summary"
             android:defaultValue="false" />
+        <ListPreference
+            android:key="light_notifications_effect"
+            android:title="@string/light_effect_title"
+            android:entries="@array/light_effect_entries"
+            android:entryValues="@array/light_effect_values"
+            android:summary="%s"
+            android:dependency="light_notifications_enable"
+            android:defaultValue="breathe" />
         <com.xiaomi.settings.light.LedColorPreference
             android:key="light_notifications_color"
             android:title="@string/led_color_title"
             android:dependency="light_notifications_enable"
             android:defaultValue="ff0000" />
+        <Preference
+            android:key="light_notifications_preview"
+            android:title="@string/light_preview_title"
+            android:summary="@string/light_preview_summary"
+            android:dependency="light_notifications_enable" />
         <Preference
             android:key="light_notifications_apps"
             android:title="@string/light_notifications_apps_title"
@@ -141,6 +180,19 @@
             android:title="@string/light_dynamic_notifications_title"
             android:summary="@string/light_dynamic_notifications_summary"
             android:defaultValue="false" />
+        <ListPreference
+            android:key="light_dynamic_notifications_effect"
+            android:title="@string/light_effect_title"
+            android:entries="@array/light_effect_entries"
+            android:entryValues="@array/light_effect_values"
+            android:summary="%s"
+            android:dependency="light_dynamic_notifications_enable"
+            android:defaultValue="wave" />
+        <Preference
+            android:key="light_dynamic_notifications_preview"
+            android:title="@string/light_preview_title"
+            android:summary="@string/light_preview_summary"
+            android:dependency="light_dynamic_notifications_enable" />
         <Preference
             android:key="light_dynamic_notifications_apps"
             android:title="@string/light_dynamic_notifications_apps_title"
